@@ -16,6 +16,8 @@ O dashboard contempla:
 - Análise detalhada de falhas e erros por organização e por job  
 - Histórico detalhado de eventos críticos (`failed`, `error`, `unreachable`)  
 
+![AAP Monitoring Jobs](aap-monitoring-job.png)
+
 ---
 
 ## 🛠️ Pré-requisitos
