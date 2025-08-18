@@ -2,6 +2,8 @@
 
 Este repositório contém um dashboard para **monitoramento de jobs e workflows no Ansible Automation Platform**, criado para fornecer **visibilidade da saúde da automação**, eficiência de execuções e detalhamento de falhas.
 
+![AAP Monitoring Jobs](aap-monitoring-job.png)
+
 ---
 
 ## Funcionalidades
@@ -15,8 +17,6 @@ O dashboard contempla:
 - Análise de tempo de execução (jobs/workflows mais rápidos e mais lentos)  
 - Análise detalhada de falhas e erros por organização e por job  
 - Histórico detalhado de eventos críticos (`failed`, `error`, `unreachable`)  
-
-![AAP Monitoring Jobs](aap-monitoring-job.png)
 
 ---
 
