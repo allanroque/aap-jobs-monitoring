@@ -77,3 +77,7 @@ http://localhost:3000/connections/datasources/edit/eend552i4l6gwb
 ---
 
 **Dica**: Combine este dashboard com alertas do Grafana para acompanhamento proativo de falhas em jobs críticos.
+
+---
+
+Material para recriar estes painéis no Datadog: pasta [`datadog/`](datadog/).

@@ -1,0 +1,312 @@
+# Exemplo para <diretório do Agent>/conf.d/postgres.d/conf.yaml
+# As queries foram executadas no laboratório (AAP 2.7).
+# A configuração do Agent NÃO foi executada: os nomes das opções seguem
+# a documentação do Datadog (dez/2026). Validar com: datadog-agent check postgres
+init_config:
+
+instances:
+  - host: <HOST_DO_BANCO>
+    port: 5432
+    username: <USUARIO_SOMENTE_LEITURA>
+    # senha: preferir o gerenciamento de segredos do Agent
+    password: <SENHA>
+    # nome do banco do controller na sua instalação
+    dbname: automationcontroller
+    # opcional: coleta só as queries abaixo, sem as métricas padrão do Postgres
+    only_custom_queries: true
+    custom_queries:
+      # 01-jobs-por-org-tipo-status.sql
+      - metric_prefix: aap
+        collection_interval: 300
+        query: |
+          SELECT COALESCE(o.name, 'sem_org') AS organizacao,
+                 ct.model                    AS tipo,
+                 uj.status                   AS status,
+                 COUNT(*)                    AS total,
+                 COUNT(*)                    AS total_acumulado
+          FROM main_unifiedjob uj
+          JOIN django_content_type ct      ON ct.id = uj.polymorphic_ctype_id
+          LEFT JOIN main_organization o    ON o.id  = uj.organization_id
+          WHERE ct.model IN ('job', 'workflowjob')
+          GROUP BY 1, 2, 3
+        columns:
+          - {name: organizacao, type: tag}
+          - {name: tipo, type: tag}
+          - {name: status, type: tag}
+          - {name: jobs.total, type: gauge}
+          - {name: jobs.finalizados, type: monotonic_count}
+        tags: ["fonte:aap_controller_db"]
+      # 02-inventario-da-plataforma.sql
+      - metric_prefix: aap
+        collection_interval: 300
+        query: |
+          SELECT
+            (SELECT COUNT(*) FROM main_organization)        AS organizacoes,
+            (SELECT COUNT(*) FROM auth_user)                AS usuarios,
+            (SELECT COUNT(*) FROM main_inventory)           AS inventarios,
+            (SELECT COUNT(*) FROM main_project)             AS projetos,
+            (SELECT COUNT(*) FROM main_host)                AS hosts,
+            (SELECT COUNT(*) FROM main_credential)          AS credenciais,
+            (SELECT COUNT(*) FROM main_jobtemplate)         AS job_templates,
+            (SELECT COUNT(*) FROM main_workflowjobtemplate) AS workflow_templates
+        columns:
+          - {name: plataforma.organizacoes, type: gauge}
+          - {name: plataforma.usuarios, type: gauge}
+          - {name: plataforma.inventarios, type: gauge}
+          - {name: plataforma.projetos, type: gauge}
+          - {name: plataforma.hosts, type: gauge}
+          - {name: plataforma.credenciais, type: gauge}
+          - {name: plataforma.job_templates, type: gauge}
+          - {name: plataforma.workflow_templates, type: gauge}
+        tags: ["fonte:aap_controller_db"]
+      # 03-templates-30d.sql
+      - metric_prefix: aap
+        collection_interval: 300
+        query: |
+          SELECT COALESCE(o.name, 'sem_org')                           AS organizacao,
+                 ct.model                                              AS tipo,
+                 t.name                                                AS template,
+                 COUNT(*)                                              AS execucoes,
+                 COUNT(*) FILTER (WHERE uj.status = 'successful')      AS sucesso,
+                 COUNT(*) FILTER (WHERE uj.status = 'failed')          AS falha,
+                 COALESCE(ROUND(AVG(uj.elapsed) FILTER (WHERE uj.status = 'successful'), 2), 0) AS duracao_media_seg
+          FROM main_unifiedjob uj
+          JOIN django_content_type ct        ON ct.id = uj.polymorphic_ctype_id
+          JOIN main_unifiedjobtemplate t     ON t.id  = uj.unified_job_template_id
+          LEFT JOIN main_organization o      ON o.id  = uj.organization_id
+          WHERE ct.model IN ('job', 'workflowjob')
+            AND uj.finished >= now() - interval '30 days'
+          GROUP BY 1, 2, 3
+        columns:
+          - {name: organizacao, type: tag}
+          - {name: tipo, type: tag}
+          - {name: template, type: tag}
+          - {name: template.execucoes_30d, type: gauge}
+          - {name: template.sucesso_30d, type: gauge}
+          - {name: template.falha_30d, type: gauge}
+          - {name: template.duracao_media_seg_30d, type: gauge}
+        tags: ["fonte:aap_controller_db"]
+      # 04-sli-30d.sql
+      - metric_prefix: aap
+        collection_interval: 300
+        query: |
+          WITH base AS (
+            SELECT COALESCE(o.name, 'sem_org') AS organizacao, uj.status, uj.finished
+            FROM main_job j
+            JOIN main_unifiedjob uj           ON uj.id = j.unifiedjob_ptr_id
+            LEFT JOIN main_organization o     ON o.id  = uj.organization_id
+            WHERE uj.finished >= now() - interval '30 days'
+               OR (uj.finished IS NULL AND uj.status IN ('new', 'pending', 'waiting', 'running'))
+          )
+          SELECT organizacao,
+                 COUNT(*) FILTER (WHERE status = 'successful')              AS sucesso,
+                 COUNT(*) FILTER (WHERE status = 'failed')                  AS falha,
+                 COUNT(*) FILTER (WHERE status = 'error')                   AS erro,
+                 COUNT(*) FILTER (WHERE status = 'canceled')                AS cancelado,
+                 COUNT(*) FILTER (WHERE finished IS NULL)                   AS em_execucao
+          FROM base
+          GROUP BY 1
+        columns:
+          - {name: organizacao, type: tag}
+          - {name: sli.sucesso_30d, type: gauge}
+          - {name: sli.falha_30d, type: gauge}
+          - {name: sli.erro_30d, type: gauge}
+          - {name: sli.cancelado_30d, type: gauge}
+          - {name: sli.em_execucao, type: gauge}
+        tags: ["fonte:aap_controller_db"]
+      # 05-eventos-de-falha-30d.sql
+      - metric_prefix: aap
+        collection_interval: 900
+        query: |
+          SELECT COALESCE(o.name, 'sem_org') AS organizacao,
+                 je.event                    AS evento,
+                 COUNT(*)                    AS total
+          FROM main_jobevent je
+          JOIN main_unifiedjob uj           ON uj.id = je.job_id
+          LEFT JOIN main_organization o     ON o.id  = uj.organization_id
+          WHERE je.job_created >= now() - interval '30 days'
+            AND je.event IN ('runner_on_failed', 'runner_item_on_failed', 'runner_on_unreachable', 'error', 'warning')
+            AND COALESCE(je.event_data::jsonb->'res'->>'ignore_errors', 'false') != 'true'
+            AND COALESCE(je.event_data::jsonb->>'ignore_errors', 'false') != 'true'
+          GROUP BY 1, 2
+        columns:
+          - {name: organizacao, type: tag}
+          - {name: evento, type: tag}
+          - {name: eventos_falha.total_30d, type: gauge}
+        tags: ["fonte:aap_controller_db"]
+      # 06-roi-30d.sql
+      - metric_prefix: aap
+        collection_interval: 300
+        query: |
+          WITH params AS (
+            SELECT 15.0::numeric AS tempo_manual_por_host_min,  -- manual_time_per_host_minutes
+                   0.10::numeric AS custo_aap_min,              -- aap_cost_per_minute
+                   2.50::numeric AS custo_padrao_min            -- employee_cost_per_minute
+          ),
+          custo_time(time_area, custo_min) AS (
+            VALUES ('seguranca', 3.00), ('operacoes', 2.20), ('devops', 2.80), ('sre', 3.20),
+                   ('cloud', 3.00), ('network', 2.60), ('dba', 3.10)
+          ),
+          template_labels AS (
+            SELECT ujtl.unifiedjobtemplate_id AS template_id,
+              MAX(CASE WHEN l.name ~ '^time[:=]'        THEN regexp_replace(l.name, '^time[:=]',        '') END) AS time_area,
+              MAX(CASE WHEN l.name ~ '^dominio[:=]'     THEN regexp_replace(l.name, '^dominio[:=]',     '') END) AS dominio,
+              MAX(CASE WHEN l.name ~ '^criticidade[:=]' THEN regexp_replace(l.name, '^criticidade[:=]', '') END) AS criticidade,
+              MAX(CASE WHEN l.name ~ '^ambiente[:=]'    THEN regexp_replace(l.name, '^ambiente[:=]',    '') END) AS ambiente
+            FROM main_unifiedjobtemplate_labels ujtl
+            JOIN main_label l ON l.id = ujtl.label_id
+            GROUP BY ujtl.unifiedjobtemplate_id
+          ),
+          host_counts AS (
+            SELECT job_id, COUNT(*) AS host_count FROM main_jobhostsummary GROUP BY job_id
+          ),
+          job_meta AS (
+            SELECT COALESCE(org.name, 'sem_org') AS organizacao,
+                   tl.time_area, tl.dominio, tl.criticidade, tl.ambiente,
+                   uj.status,
+                   COALESCE(hc.host_count, 0) AS host_count,
+                   COALESCE(hc.host_count, 1) * p.tempo_manual_por_host_min
+                     * COALESCE(ct2.custo_min, p.custo_padrao_min)                AS custo_manual,
+                   COALESCE(uj.elapsed, 0) / 60.0 * p.custo_aap_min               AS custo_aap,
+                   GREATEST((COALESCE(hc.host_count, 1) * p.tempo_manual_por_host_min
+                             - COALESCE(uj.elapsed, 0) / 60.0) / 60.0, 0)         AS horas_economizadas
+            FROM main_unifiedjob uj
+            CROSS JOIN params p
+            JOIN django_content_type ct      ON ct.id = uj.polymorphic_ctype_id
+            LEFT JOIN main_organization org  ON org.id = uj.organization_id
+            LEFT JOIN host_counts hc         ON hc.job_id = uj.id
+            JOIN template_labels tl          ON tl.template_id = uj.unified_job_template_id
+             AND tl.time_area IS NOT NULL AND tl.dominio IS NOT NULL
+             AND tl.criticidade IS NOT NULL AND tl.ambiente IS NOT NULL
+            LEFT JOIN custo_time ct2         ON ct2.time_area = tl.time_area
+            WHERE ct.model IN ('job', 'workflowjob', 'adhoccommand')
+              AND uj.status IN ('successful', 'failed', 'error', 'canceled')
+              AND uj.created >= now() - interval '30 days'
+          )
+          SELECT organizacao, time_area, dominio, criticidade, ambiente,
+                 COUNT(*)                                             AS execucoes,
+                 COUNT(*) FILTER (WHERE status = 'successful')        AS sucesso,
+                 COUNT(*) FILTER (WHERE status IN ('failed','error')) AS falha,
+                 SUM(host_count)                                      AS hosts,
+                 ROUND(SUM(custo_manual)::numeric, 2)                 AS custo_manual,
+                 ROUND(SUM(custo_aap)::numeric, 2)                    AS custo_aap,
+                 ROUND(SUM(custo_manual - custo_aap)::numeric, 2)     AS economia,
+                 ROUND(SUM(horas_economizadas)::numeric, 2)           AS horas_economizadas
+          FROM job_meta
+          GROUP BY 1, 2, 3, 4, 5
+        columns:
+          - {name: organizacao, type: tag}
+          - {name: time_area, type: tag}
+          - {name: dominio, type: tag}
+          - {name: criticidade, type: tag}
+          - {name: ambiente, type: tag}
+          - {name: roi.execucoes_30d, type: gauge}
+          - {name: roi.sucesso_30d, type: gauge}
+          - {name: roi.falha_30d, type: gauge}
+          - {name: roi.hosts_30d, type: gauge}
+          - {name: roi.custo_manual_30d, type: gauge}
+          - {name: roi.custo_aap_30d, type: gauge}
+          - {name: roi.economia_30d, type: gauge}
+          - {name: roi.horas_economizadas_30d, type: gauge}
+        tags: ["fonte:aap_controller_db"]
+      # 07-cobertura-taxonomia.sql
+      - metric_prefix: aap
+        collection_interval: 3600
+        query: |
+          WITH labeled AS (
+            SELECT ujtl.unifiedjobtemplate_id AS tid,
+              bool_or(l.name ~ '^time[:=]')        AS t,
+              bool_or(l.name ~ '^dominio[:=]')     AS d,
+              bool_or(l.name ~ '^criticidade[:=]') AS c,
+              bool_or(l.name ~ '^ambiente[:=]')    AS a
+            FROM main_unifiedjobtemplate_labels ujtl
+            JOIN main_label l ON l.id = ujtl.label_id
+            GROUP BY 1
+          ),
+          jt AS (
+            SELECT ujt.id FROM main_unifiedjobtemplate ujt
+            JOIN django_content_type ct ON ct.id = ujt.polymorphic_ctype_id
+            WHERE ct.model IN ('jobtemplate', 'workflowjobtemplate')
+          )
+          SELECT COUNT(*)                                               AS templates,
+                 COUNT(*) FILTER (WHERE lb.t AND lb.d AND lb.c AND lb.a) AS templates_com_taxonomia
+          FROM jt LEFT JOIN labeled lb ON lb.tid = jt.id
+        columns:
+          - {name: taxonomia.templates, type: gauge}
+          - {name: taxonomia.templates_completos, type: gauge}
+        tags: ["fonte:aap_controller_db"]
+      # 09-roi-hoje.sql
+      - metric_prefix: aap
+        collection_interval: 300
+        query: |
+          WITH params AS (
+            SELECT 15.0::numeric AS tempo_manual_por_host_min,  -- manual_time_per_host_minutes
+                   0.10::numeric AS custo_aap_min,              -- aap_cost_per_minute
+                   2.50::numeric AS custo_padrao_min            -- employee_cost_per_minute
+          ),
+          custo_time(time_area, custo_min) AS (
+            VALUES ('seguranca', 3.00), ('operacoes', 2.20), ('devops', 2.80), ('sre', 3.20),
+                   ('cloud', 3.00), ('network', 2.60), ('dba', 3.10)
+          ),
+          template_labels AS (
+            SELECT ujtl.unifiedjobtemplate_id AS template_id,
+              MAX(CASE WHEN l.name ~ '^time[:=]'        THEN regexp_replace(l.name, '^time[:=]',        '') END) AS time_area,
+              MAX(CASE WHEN l.name ~ '^dominio[:=]'     THEN regexp_replace(l.name, '^dominio[:=]',     '') END) AS dominio,
+              MAX(CASE WHEN l.name ~ '^criticidade[:=]' THEN regexp_replace(l.name, '^criticidade[:=]', '') END) AS criticidade,
+              MAX(CASE WHEN l.name ~ '^ambiente[:=]'    THEN regexp_replace(l.name, '^ambiente[:=]',    '') END) AS ambiente
+            FROM main_unifiedjobtemplate_labels ujtl
+            JOIN main_label l ON l.id = ujtl.label_id
+            GROUP BY ujtl.unifiedjobtemplate_id
+          ),
+          host_counts AS (
+            SELECT job_id, COUNT(*) AS host_count FROM main_jobhostsummary GROUP BY job_id
+          ),
+          job_meta AS (
+            SELECT COALESCE(org.name, 'sem_org') AS organizacao,
+                   tl.time_area, tl.dominio, tl.criticidade, tl.ambiente,
+                   uj.status,
+                   COALESCE(hc.host_count, 0) AS host_count,
+                   COALESCE(hc.host_count, 1) * p.tempo_manual_por_host_min
+                     * COALESCE(ct2.custo_min, p.custo_padrao_min)                AS custo_manual,
+                   COALESCE(uj.elapsed, 0) / 60.0 * p.custo_aap_min               AS custo_aap,
+                   GREATEST((COALESCE(hc.host_count, 1) * p.tempo_manual_por_host_min
+                             - COALESCE(uj.elapsed, 0) / 60.0) / 60.0, 0)         AS horas_economizadas
+            FROM main_unifiedjob uj
+            CROSS JOIN params p
+            JOIN django_content_type ct      ON ct.id = uj.polymorphic_ctype_id
+            LEFT JOIN main_organization org  ON org.id = uj.organization_id
+            LEFT JOIN host_counts hc         ON hc.job_id = uj.id
+            JOIN template_labels tl          ON tl.template_id = uj.unified_job_template_id
+             AND tl.time_area IS NOT NULL AND tl.dominio IS NOT NULL
+             AND tl.criticidade IS NOT NULL AND tl.ambiente IS NOT NULL
+            LEFT JOIN custo_time ct2         ON ct2.time_area = tl.time_area
+            WHERE ct.model IN ('job', 'workflowjob', 'adhoccommand')
+              AND uj.status IN ('successful', 'failed', 'error', 'canceled')
+              AND uj.created >= date_trunc('day', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo'
+          )
+          SELECT organizacao, time_area, dominio, criticidade, ambiente,
+                 COUNT(*)                                             AS execucoes,
+                 COUNT(*) FILTER (WHERE status = 'successful')        AS sucesso,
+                 COUNT(*) FILTER (WHERE status IN ('failed','error')) AS falha,
+                 SUM(host_count)                                      AS hosts,
+                 ROUND(SUM(custo_manual)::numeric, 2)                 AS custo_manual,
+                 ROUND(SUM(custo_aap)::numeric, 2)                    AS custo_aap,
+                 ROUND(SUM(custo_manual - custo_aap)::numeric, 2)     AS economia,
+                 ROUND(SUM(horas_economizadas)::numeric, 2)           AS horas_economizadas
+          FROM job_meta
+          GROUP BY 1, 2, 3, 4, 5
+        columns:
+          - {name: organizacao, type: tag}
+          - {name: time_area, type: tag}
+          - {name: dominio, type: tag}
+          - {name: criticidade, type: tag}
+          - {name: ambiente, type: tag}
+          - {name: roi.execucoes_hoje, type: gauge}
+          - {name: roi.sucesso_hoje, type: gauge}
+          - {name: roi.falha_hoje, type: gauge}
+          - {name: roi.hosts_hoje, type: gauge}
+          - {name: roi.custo_manual_hoje, type: gauge}
+          - {name: roi.custo_aap_hoje, type: gauge}
+          - {name: roi.economia_hoje, type: gauge}
+          - {name: roi.horas_economizadas_hoje, type: gauge}
+        tags: ["fonte:aap_controller_db"]
